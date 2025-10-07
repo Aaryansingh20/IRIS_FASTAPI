@@ -15,4 +15,4 @@ COPY . /code/
 
 # Run the app. Gunicorn is the production server.
 # Hugging Face Spaces expects the app to run on port 7860.
-CMD ["gunicorn", "-w", "4", "-k", "uvicorn.workers.UvicornWorker", "app:app", "--bind", "0.0.0.0:7860"]
+CMD ["gunicorn", "-w", "2", "-k", "uvicorn.workers.UvicornWorker", "app:app", "--bind", "0.0.0.0:7860"]
