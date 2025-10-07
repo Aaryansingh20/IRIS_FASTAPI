@@ -1,0 +1,21 @@
+# Virtual Environment
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Environment variables
+.env
+
+# VS Code
+.vscode/
+.devcontainer/
+
+# Generated ML files
+faiss_index/
+rl_model.json
+
+# OS-specific
+.DS_Store
