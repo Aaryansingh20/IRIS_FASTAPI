@@ -9,13 +9,9 @@ from typing import List, Optional
 import json
 import random
 from datetime import datetime
-import pytesseract
-# pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-from PIL import Image
 import base64
 import fitz  # PyMuPDF for PDF image extraction
-from transformers import BlipProcessor, BlipForConditionalGeneration
-import torch
+from PIL import Image
 
 # Load environment variables from .env file
 app = FastAPI()
@@ -233,39 +229,6 @@ def get_direct_gemini_response(question, api_key, model_name="gemini-2.5-pro"):
     response = model.generate_content(question)
     return response.text
 
-# Helper to extract text from images using OCR
-def extract_text_from_image(image_file):
-    try:
-        image = Image.open(image_file)
-        text = pytesseract.image_to_string(image)
-        return text
-    except Exception as e:
-        return f"[OCR error: {str(e)}]"
-
-# Load models lazily to avoid startup timeout
-blip_processor = None
-blip_model = None
-
-def load_blip_models():
-    global blip_processor, blip_model
-    if blip_processor is None:
-        blip_processor = BlipProcessor.from_pretrained("Salesforce/blip-image-captioning-base")
-        blip_model = BlipForConditionalGeneration.from_pretrained("Salesforce/blip-image-captioning-base")
-    return blip_processor, blip_model
-
-
-def caption_image(image_file):
-    try:
-        processor, model = load_blip_models()  # Load only when needed
-        image = Image.open(image_file).convert("RGB")
-        inputs = processor(image, return_tensors="pt")
-        with torch.no_grad():
-            out = model.generate(**inputs)
-        caption = processor.decode(out[0], skip_special_tokens=True)
-        return caption
-    except Exception as e:
-        return f"[Captioning error: {str(e)}]"
-
 
 # FastAPI app setup
 
@@ -311,7 +274,6 @@ async def chat(
     docs = []
     image_texts = []
     pdf_images = []
-    image_captions = []
     
     # Add this check at the very beginning
     if files is None:
@@ -326,27 +288,11 @@ async def chat(
                 # Always extract images from PDF
                 extracted_images = extract_images_from_pdf(io.BytesIO(content))
                 pdf_images.extend(extracted_images)
-                # Caption each extracted image
-                for img in extracted_images:
-                    if "base64" in img:
-                        image_bytes = base64.b64decode(img["base64"])
-                        try:
-                            caption = caption_image(io.BytesIO(image_bytes))
-                        except Exception as e:
-                            caption = f"[Captioning error: {str(e)}]"
-                        image_captions.append({"caption": caption, "page": img["page"], "index": img["index"]})
             elif filename.endswith(".docx"):
                 text = extract_text_from_docx(io.BytesIO(content))
                 docs.append({"filename": file.filename, "text": text})
             elif filename.endswith((".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp")):
-                text = extract_text_from_image(io.BytesIO(content))
-                image_texts.append({"filename": file.filename, "text": text})
-                # Caption uploaded image
-                try:
-                    caption = caption_image(io.BytesIO(content))
-                except Exception as e:
-                    caption = f"[Captioning error: {str(e)}]"
-                image_captions.append({"caption": caption, "filename": file.filename})
+                image_texts.append({"filename": file.filename})
             else:
                 continue
     else:
@@ -356,8 +302,7 @@ async def chat(
     if use_pdf:
         try:
             raw_text = "".join([doc["text"] for doc in docs])
-            image_text = "\n".join([img["text"] for img in image_texts])
-            combined_context = raw_text + "\n" + image_text
+            combined_context = raw_text
             print("Combined context sent to Gemini:", combined_context[:1000])  # Log first 1000 chars for debug
             if not combined_context.strip() and not pdf_images:
                 return JSONResponse(content={"response": "No text or images could be extracted from the uploaded files or images."})
@@ -411,7 +356,6 @@ async def chat(
             return JSONResponse(content={
                 "response": response_output, 
                 "images": pdf_images, 
-                "captions": image_captions,
                 "rl_action": chosen_action,
                 "reward": f"{reward:.2f}"
             })
@@ -459,8 +403,7 @@ async def chat_stream(
                 text = extract_text_from_docx(io.BytesIO(content))
                 docs.append({"filename": file.filename, "text": text})
             elif filename.endswith((".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp")):
-                text = extract_text_from_image(io.BytesIO(content))
-                image_texts.append({"filename": file.filename, "text": text})
+                image_texts.append({"filename": file.filename})
             else:
                 continue
     else:
@@ -470,8 +413,7 @@ async def chat_stream(
     if use_pdf:
         try:
             raw_text = "".join([doc["text"] for doc in docs])
-            image_text = "\n".join([img["text"] for img in image_texts])
-            combined_context = raw_text + "\n" + image_text
+            combined_context = raw_text
             print("Combined context sent to Gemini:", combined_context[:1000])  # Log first 1000 chars for debug
             if not combined_context.strip():
                 def error_gen():
@@ -511,7 +453,7 @@ async def chat_stream(
                 docs_retrieved = new_db.similarity_search(message)
             
             chain = get_conversational_chain(api_key=GEMINI_API_KEY)
-            response = chain({"input_documents": docs_retrieved, "question": message}, return_only_outputs=True)
+            response = chain.invoke({"input_documents": docs_retrieved, "question": message})
             response_output = response['output_text']
             
             if not response_output or "answer is not available in the context" in response_output.lower():
@@ -544,25 +486,6 @@ async def chat_stream(
             def error_gen():
                 yield f"Error from Gemini: {str(e)}"
             return StreamingResponse(error_gen(), media_type="text/plain")
-
-# Add image generation endpoint using Gemini 2.5
-@app.post("/generate-image")
-async def generate_image(
-    data: dict = Body(...)
-):
-    prompt = data.get("prompt")
-    size = data.get("size", "512x512")
-    style = data.get("style", "natural")
-    if not prompt:
-        return JSONResponse(content={"error": "Prompt is required."}, status_code=400)
-    try:
-        genai.configure(api_key=GEMINI_API_KEY)
-        image_prompt = f"""Generate a detailed description for an image based on this prompt: '{prompt}'. The description should be in the {style} style and optimized for a {size} resolution. Make the description visual and detailed so it can be understood easily."""
-        model = genai.GenerativeModel("gemini-2.5-pro")
-        response = model.generate_content(image_prompt)
-        return {"description": response.text}
-    except Exception as e:
-        return JSONResponse(content={"error": str(e)}, status_code=500)
 
 # Add health check endpoint
 @app.get("/health")
