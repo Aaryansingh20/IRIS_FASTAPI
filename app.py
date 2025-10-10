@@ -1,38 +1,66 @@
 import os
 import io
-import docx
-from PyPDF2 import PdfReader
-from fastapi import FastAPI, File, UploadFile, Form, Body
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
-from typing import List, Optional
 import json
 import random
 from datetime import datetime
 import base64
-import fitz  # PyMuPDF for PDF image extraction
-from PIL import Image
 
 # Load environment variables from .env file
-app = FastAPI()
-@app.get("/")
-async def root():
-    return {"message": "IRIS API is running"}
 from dotenv import load_dotenv
 load_dotenv()
 
-# NEW IMPORTS FOR EMBEDDING FALLBACK
-from sentence_transformers import SentenceTransformer
-from langchain_huggingface import HuggingFaceEmbeddings
+from fastapi import FastAPI, File, UploadFile, Form, Body
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+from typing import List, Optional
 
-# LangChain and Gemini imports
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
-from langchain_community.vectorstores import FAISS
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain.chains.question_answering import load_qa_chain
-from langchain.prompts import PromptTemplate
-import google.generativeai as genai
+# Create app FIRST before heavy imports
+app = FastAPI()
+
+@app.get("/")
+async def root():
+    return {"message": "IRIS API is running"}
+
+# LAZY IMPORTS - only when needed
+def get_pdf_reader():
+    from PyPDF2 import PdfReader
+    return PdfReader
+
+def get_docx():
+    import docx
+    return docx
+
+def get_fitz():
+    import fitz
+    return fitz
+
+def get_pil():
+    from PIL import Image
+    return Image
+
+def get_langchain_imports():
+    from langchain.text_splitter import RecursiveCharacterTextSplitter
+    from langchain_google_genai import GoogleGenerativeAIEmbeddings
+    from langchain_community.vectorstores import FAISS
+    from langchain_google_genai import ChatGoogleGenerativeAI
+    from langchain.chains.question_answering import load_qa_chain
+    from langchain.prompts import PromptTemplate
+    return {
+        'RecursiveCharacterTextSplitter': RecursiveCharacterTextSplitter,
+        'GoogleGenerativeAIEmbeddings': GoogleGenerativeAIEmbeddings,
+        'FAISS': FAISS,
+        'ChatGoogleGenerativeAI': ChatGoogleGenerativeAI,
+        'load_qa_chain': load_qa_chain,
+        'PromptTemplate': PromptTemplate
+    }
+
+def get_genai():
+    import google.generativeai as genai
+    return genai
+
+def get_embeddings():
+    from langchain_huggingface import HuggingFaceEmbeddings
+    return HuggingFaceEmbeddings
 
 
 # RLAgent class (copied from app.py, without Streamlit dependencies)
@@ -69,11 +97,13 @@ class RLAgent:
 
 # Extraction and chunking helpers
 def extract_text_from_docx(docx_file):
-    doc = docx.Document(docx_file)
+    docx_module = get_docx()
+    doc = docx_module.Document(docx_file)
     text = "\n".join([para.text for para in doc.paragraphs])
     return text
 
 def extract_text_from_pdf(pdf_file):
+    PdfReader = get_pdf_reader()
     pdf_reader = PdfReader(pdf_file)
     text = ""
     for page in pdf_reader.pages:
@@ -83,6 +113,7 @@ def extract_text_from_pdf(pdf_file):
 def extract_images_from_pdf(pdf_file):
     images = []
     try:
+        fitz = get_fitz()
         pdf_file.seek(0)
         doc = fitz.open(stream=pdf_file.read(), filetype="pdf")
         for page_index in range(len(doc)):
@@ -105,19 +136,21 @@ def extract_images_from_pdf(pdf_file):
         return [{"error": str(e)}]
 
 def get_text_chunks(text, chunk_size=10000, chunk_overlap=1000):
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+    lc = get_langchain_imports()
+    text_splitter = lc['RecursiveCharacterTextSplitter'](chunk_size=chunk_size, chunk_overlap=chunk_overlap)
     chunks = text_splitter.split_text(text)
     return chunks
 
 # ENHANCED - FALLBACK VECTOR STORE FUNCTION
 def get_vector_store(text_chunks, api_key=None):
     """Enhanced vector store creation with embedding fallback"""
+    lc = get_langchain_imports()
     embeddings = None
     
     # Try Gemini embeddings first
     if api_key:
         try:
-            embeddings = GoogleGenerativeAIEmbeddings(
+            embeddings = lc['GoogleGenerativeAIEmbeddings'](
                 model="models/embedding-001", 
                 google_api_key=api_key
             )
@@ -135,7 +168,8 @@ def get_vector_store(text_chunks, api_key=None):
     # Fallback to free Hugging Face embeddings
     if embeddings is None:
         try:
-            embeddings = HuggingFaceEmbeddings(
+            HFEmbeddings = get_embeddings()
+            embeddings = HFEmbeddings(
                 model_name="all-MiniLM-L6-v2",
                 model_kwargs={'device': 'cpu'},
                 encode_kwargs={'normalize_embeddings': True}
@@ -146,6 +180,7 @@ def get_vector_store(text_chunks, api_key=None):
             raise e
     
     # Create vector store
+    FAISS = lc['FAISS']
     vector_store = FAISS.from_texts(text_chunks, embedding=embeddings)
     vector_store.save_local("faiss_index")
     
@@ -164,6 +199,9 @@ def safe_embed_query(embeddings, query):
             raise e
 
 def get_conversational_chain(api_key=None):
+    lc = get_langchain_imports()
+    genai = get_genai()
+    
     prompt_template = """
     Answer the question as detailed as possible from the provided context. If the answer is not in the provided context, say 'I don't know' and do not guess or make up information. If the user asks for images from the PDF, say 'See extracted images below.' and return the images.
 
@@ -175,9 +213,9 @@ def get_conversational_chain(api_key=None):
 
     Answer:
     """
-    model = ChatGoogleGenerativeAI(model="gemini-2.5-pro", temperature=0.3, google_api_key=api_key)
-    prompt = PromptTemplate(template=prompt_template, input_variables=["context", "question"])
-    chain = load_qa_chain(model, chain_type="stuff", prompt=prompt)
+    model = lc['ChatGoogleGenerativeAI'](model="gemini-2.5-pro", temperature=0.3, google_api_key=api_key)
+    prompt = lc['PromptTemplate'](template=prompt_template, input_variables=["context", "question"])
+    chain = lc['load_qa_chain'](model, chain_type="stuff", prompt=prompt)
     return chain
 
 def is_pdf_related_question(question, doc_names):
@@ -224,6 +262,7 @@ def is_pdf_related_question(question, doc_names):
     return False
 
 def get_direct_gemini_response(question, api_key, model_name="gemini-2.5-pro"):
+    genai = get_genai()
     genai.configure(api_key=api_key)
     model = genai.GenerativeModel(model_name)
     response = model.generate_content(question)
@@ -329,7 +368,8 @@ async def chat(
                 text_chunks = get_text_chunks(combined_context, chunk_size=15000, chunk_overlap=1500)
             
             vector_store, embeddings = get_vector_store(text_chunks, api_key=GEMINI_API_KEY)
-            new_db = FAISS.load_local("faiss_index", embeddings, allow_dangerous_deserialization=True)
+            lc = get_langchain_imports()
+            new_db = lc['FAISS'].load_local("faiss_index", embeddings, allow_dangerous_deserialization=True)
             
             if chosen_action in retrieval_actions:
                 if chosen_action == "similarity_standard":
@@ -442,7 +482,8 @@ async def chat_stream(
                 text_chunks = get_text_chunks(combined_context, chunk_size=15000, chunk_overlap=1500)
             
             vector_store, embeddings = get_vector_store(text_chunks, api_key=GEMINI_API_KEY)
-            new_db = FAISS.load_local("faiss_index", embeddings, allow_dangerous_deserialization=True)
+            lc = get_langchain_imports()
+            new_db = lc['FAISS'].load_local("faiss_index", embeddings, allow_dangerous_deserialization=True)
             
             if chosen_action in retrieval_actions:
                 if chosen_action == "similarity_standard":
@@ -471,8 +512,9 @@ async def chat_stream(
             return StreamingResponse(stream_gen(), media_type="text/plain")
             
         except Exception as e:
+            error_msg = str(e)
             def error_gen():
-                yield f"Error in processing: {str(e)}"
+                yield f"Error in processing: {error_msg}"
             return StreamingResponse(error_gen(), media_type="text/plain")
     
     else:
@@ -495,7 +537,8 @@ async def health_check():
 if __name__ == "__main__":
     import uvicorn
     
-    port = int(os.environ.get("PORT", 10000))
+    port = int(os.environ.get("PORT", 8000))
     host = os.environ.get("HOST", "0.0.0.0")
     
-    uvicorn.run("app:app", host=host, port=port, reload=False)
+    print(f"🚀 Starting server on {host}:{port}")
+    uvicorn.run(app, host=host, port=port, reload=False)
